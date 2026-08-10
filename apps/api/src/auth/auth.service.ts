@@ -7,6 +7,7 @@ import {
 import { UserRole, UserStatus } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
 import type { UserDto } from '../common/dto/contracts';
+import { AppConfigService } from '../config/app-config.service';
 import { toUserDto } from '../mappers';
 import { PrismaService } from '../prisma/prisma.service';
 import type { LoginDto } from './dto/login.dto';
@@ -22,7 +23,11 @@ export function redirectPathForRole(role: UserRole): string {
 
 export interface RegisterResult {
   user: UserDto;
-  /** Always true for self-registration — the account starts unverified. */
+  /**
+   * True when REQUIRE_EMAIL_VERIFICATION is on — the account starts unverified
+   * and the client must route to the verification page. False when the flag is
+   * off: the account is usable immediately and the client goes straight to login.
+   */
   requiresEmailVerification: boolean;
 }
 
@@ -39,18 +44,27 @@ export class AuthService {
     private readonly prisma: PrismaService,
     private readonly tokens: TokenService,
     private readonly emailFlows: EmailFlowService,
+    private readonly config: AppConfigService,
   ) {}
 
   /**
-   * Registers a normal USER (role input is never accepted). The account starts
-   * unverified and a verification mail is sent. Re-registering an email that
-   * is pending verification never creates a duplicate — it re-enters the
-   * verification flow instead (resend honors the cooldown silently).
+   * Registers a normal USER (role input is never accepted).
+   *
+   * With REQUIRE_EMAIL_VERIFICATION on, the account starts unverified and a
+   * verification mail is sent; re-registering an email that is pending
+   * verification never creates a duplicate — it re-enters the verification flow
+   * instead (resend honors the cooldown silently).
+   *
+   * With the flag off, the account is marked verified on creation and no mail
+   * is sent, so a deployment without working outbound mail is still usable.
    */
   async register(dto: RegisterDto): Promise<RegisterResult> {
+    const requireVerification = this.config.requireEmailVerification;
     const existing = await this.prisma.user.findUnique({ where: { email: dto.email } });
     if (existing) {
-      if (existing.emailVerifiedAt) {
+      // With verification off, a pending account can simply be logged into,
+      // so a duplicate registration is a plain conflict.
+      if (existing.emailVerifiedAt || !requireVerification) {
         throw new ConflictException({
           code: 'EMAIL_ALREADY_REGISTERED',
           message: '此 Email 已註冊,請直接登入。',
@@ -69,11 +83,16 @@ export class AuthService {
         displayName: dto.displayName,
         role: UserRole.USER,
         status: UserStatus.ACTIVE,
+        // Verified up-front when the flag is off — otherwise turning the flag
+        // back on later would lock out every account made in the meantime.
+        ...(requireVerification ? {} : { emailVerifiedAt: new Date() }),
         profile: { create: {} },
       },
     });
-    await this.emailFlows.trySendVerification(user);
-    return { user: toUserDto(user), requiresEmailVerification: true };
+    if (requireVerification) {
+      await this.emailFlows.trySendVerification(user);
+    }
+    return { user: toUserDto(user), requiresEmailVerification: requireVerification };
   }
 
   async validateAndLogin(dto: LoginDto): Promise<LoginResult> {
@@ -99,7 +118,9 @@ export class AuthService {
     }
     // Correct credentials but unverified email → no token of any kind is issued.
     // Checked after the password so unauthenticated probing can't detect it.
-    if (!user.emailVerifiedAt) {
+    // Skipped entirely while REQUIRE_EMAIL_VERIFICATION is off, which also lets
+    // accounts left unverified by an earlier broken mail setup log in.
+    if (this.config.requireEmailVerification && !user.emailVerifiedAt) {
       throw new ForbiddenException({
         code: 'EMAIL_NOT_VERIFIED',
         message: 'Email 尚未完成驗證,請先完成信箱驗證後再登入。',
