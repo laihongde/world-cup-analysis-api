@@ -1,6 +1,7 @@
 import { ConflictException, ForbiddenException, UnauthorizedException } from '@nestjs/common';
 import { UserRole, UserStatus } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
+import type { AppConfigService } from '../config/app-config.service';
 import type { PrismaService } from '../prisma/prisma.service';
 import { AuthService } from './auth.service';
 import type { EmailFlowService } from './email-flow.service';
@@ -29,15 +30,21 @@ describe('AuthService', () => {
   let emailFlows: { trySendVerification: jest.Mock };
   let service: AuthService;
 
+  /** Rebuilds the service with REQUIRE_EMAIL_VERIFICATION set either way. */
+  function buildService(requireEmailVerification: boolean): AuthService {
+    return new AuthService(
+      prisma as unknown as PrismaService,
+      tokens,
+      emailFlows as unknown as EmailFlowService,
+      { requireEmailVerification } as unknown as AppConfigService,
+    );
+  }
+
   beforeEach(() => {
     prisma = { user: { findUnique: jest.fn(), create: jest.fn() } };
     tokens = { sign: jest.fn().mockReturnValue({ token: 't', maxAge: 100 }) } as unknown as TokenService;
     emailFlows = { trySendVerification: jest.fn().mockResolvedValue(true) };
-    service = new AuthService(
-      prisma as unknown as PrismaService,
-      tokens,
-      emailFlows as unknown as EmailFlowService,
-    );
+    service = buildService(true);
   });
 
   describe('register', () => {
@@ -129,6 +136,58 @@ describe('AuthService', () => {
     });
 
     it('does not reveal the verification state on a wrong password', async () => {
+      prisma.user.findUnique.mockResolvedValue(buildUser({ emailVerifiedAt: null }));
+      await expect(
+        service.validateAndLogin({ email: 'u@e.com', password: 'wrong-password' }),
+      ).rejects.toBeInstanceOf(UnauthorizedException);
+    });
+  });
+
+  describe('REQUIRE_EMAIL_VERIFICATION=false', () => {
+    beforeEach(() => {
+      service = buildService(false);
+    });
+
+    it('creates an already-verified USER and sends no mail', async () => {
+      prisma.user.findUnique.mockResolvedValue(null);
+      prisma.user.create.mockResolvedValue(buildUser());
+      const result = await service.register({
+        email: 'u@e.com',
+        password: PASSWORD,
+        displayName: 'U',
+      });
+      expect(result.requiresEmailVerification).toBe(false);
+      expect(prisma.user.create.mock.calls[0][0].data.emailVerifiedAt).toBeInstanceOf(Date);
+      expect(emailFlows.trySendVerification).not.toHaveBeenCalled();
+    });
+
+    it('treats a pending duplicate as EMAIL_ALREADY_REGISTERED', async () => {
+      prisma.user.findUnique.mockResolvedValue(buildUser({ emailVerifiedAt: null }));
+      const attempt = service.register({ email: 'u@e.com', password: PASSWORD, displayName: 'U' });
+      await expect(attempt).rejects.toBeInstanceOf(ConflictException);
+      await expect(attempt).rejects.toMatchObject({
+        response: { code: 'EMAIL_ALREADY_REGISTERED' },
+      });
+      expect(prisma.user.create).not.toHaveBeenCalled();
+    });
+
+    it('lets an account left unverified by a broken mail setup log in', async () => {
+      prisma.user.findUnique.mockResolvedValue(buildUser({ emailVerifiedAt: null }));
+      const result = await service.validateAndLogin({ email: 'u@e.com', password: PASSWORD });
+      expect(result.token).toBe('t');
+      expect(result.redirectPath).toBe('/matches');
+    });
+
+    it('still rejects a disabled account', async () => {
+      prisma.user.findUnique.mockResolvedValue(
+        buildUser({ emailVerifiedAt: null, status: UserStatus.DISABLED }),
+      );
+      await expect(
+        service.validateAndLogin({ email: 'u@e.com', password: PASSWORD }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it('still rejects a wrong password', async () => {
       prisma.user.findUnique.mockResolvedValue(buildUser({ emailVerifiedAt: null }));
       await expect(
         service.validateAndLogin({ email: 'u@e.com', password: 'wrong-password' }),

@@ -66,6 +66,12 @@ export class AppConfigService {
     };
   }
 
+  get requireEmailVerification(): boolean {
+    // The e2e suite drives the full register -> mail token -> verify -> login
+    // flow, so tests keep it on regardless of the production default.
+    return this.isTest ? true : this.get("REQUIRE_EMAIL_VERIFICATION");
+  }
+
   get mail() {
     return {
       // Tests must never send real mail (spec) — force the fake provider.

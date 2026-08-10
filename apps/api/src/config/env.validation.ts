@@ -63,6 +63,11 @@ export const envSchema = z.object({
   NEWS_API_KEY: z.string().optional().default(""),
   NEWS_API_BASE_URL: z.string().default("https://newsapi.org/v2"),
 
+  // Gates the login-time email check. Off by default so a deployment without
+  // working outbound mail stays usable; set to true once mail delivery is
+  // confirmed, and unverified accounts are blocked at login again.
+  REQUIRE_EMAIL_VERIFICATION: boolFromString(false),
+
   // Mail (email verification / password reset). NODE_ENV=test always forces
   // the fake provider regardless of MAIL_PROVIDER — tests must never send mail.
   MAIL_PROVIDER: z.enum(["smtp", "gmail", "fake"]).default("fake"),
